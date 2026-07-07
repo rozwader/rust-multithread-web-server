@@ -89,6 +89,7 @@ impl Server{
     pub fn listen(self, port: &str){
         let endpoints = Arc::new(self.endpoints);
         let port: String = "127.0.0.1:".to_owned() + port;
+        
         let listener = TcpListener::bind(port).unwrap();
         let pool = ThreadPool::new(self.amount_of_threads);
 
@@ -115,15 +116,6 @@ fn parse_method(raw: &Option<&str>) -> Method{
     method
 }
 
-fn parse_route(raw: &String) -> String {
-    let route = raw
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/");
-
-    return route.to_string();
-}
-
 fn parse_request(raw: &String) -> (&str, &str, &str) {
     let mut parts = raw.split_whitespace();
 
@@ -139,23 +131,23 @@ fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>){
     let request_line = buf_reader.lines().next().unwrap().unwrap();
 
     let method = parse_method(&request_line.split_whitespace().next());
-    let route = parse_route(&request_line);
 
     let request = parse_request(&request_line);
+    let (route, version) = (request.1, request.2);
     let response: String;
 
     if let Some(endpoint) = endpoints
         .iter()
         .find(|_endpoint| _endpoint.method == method && _endpoint.path == route)
     {
-        let event = (endpoint.event)(EndpointRequest { method, path: request.1.to_string(), version: request.2.to_string() });
+        let event = (endpoint.event)(EndpointRequest { method, path: route.to_string(), version: version.to_string() });
 
         let (status, status_code, mess_len, message) = (event.status, event.status_code, event.message.len(), event.message);
-        response = format!("{} {status_code} {status}\r\nContent-Length: {mess_len}\r\n\r\n{message}", request.2);
+        response = format!("{} {status_code} {status}\r\nContent-Length: {mess_len}\r\n\r\n{message}", version);
     } else {
         let message = "Endpoint not found!";
         let mess_len = message.len();
-        response = format!("{} 404 NOT FOUND\r\nContent-Length: {mess_len}\r\n\r\n{message}", request.2);
+        response = format!("{} 404 NOT FOUND\r\nContent-Length: {mess_len}\r\n\r\n{message}", version);
     }
 
     stream.write_all(response.as_bytes()).unwrap();
