@@ -22,8 +22,11 @@ impl <'a> RouteBuilder<'a> {
         self
     }
 
-    pub fn handler(mut self, handler: EndpointEvent){
-        self.endpoint.event = handler;
+    pub fn handler<F>(mut self, handler: F)
+    where 
+        F: Fn(EndpointRequest) -> EndpointResponse + Send + Sync + 'static
+    {
+        self.endpoint.event = Some(Box::new(handler));
 
         self.server.endpoints.push(self.endpoint);
     }
