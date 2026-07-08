@@ -1,5 +1,5 @@
 use core::fmt;
-use std::{io::{BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, sync::Arc};
+use std::{io::{BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, str::FromStr, sync::Arc};
 
 use crate::multithreads::ThreadPool;
 
@@ -12,7 +12,21 @@ enum Method {
     UNKNOWN
 }
 
-pub enum ResponseStatus{
+impl FromStr for Method {
+  type Err = ();
+
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    match s {
+      "GET" => Ok(Self::GET),
+      "POST" => Ok(Self::POST),
+      "PUT" => Ok(Self::PUT),
+      "DELETE" => Ok(Self::DELETE),
+      _ => Ok(Self::UNKNOWN)
+    }
+  }
+} 
+
+pub enum ResponseStatus {
     Ok,
     BadRequest,
     NotFound,
@@ -30,13 +44,13 @@ impl fmt::Display for ResponseStatus {
     }
 }
 
-pub struct EndpointResponse{
+pub struct EndpointResponse {
     pub status: ResponseStatus,
     pub status_code: u16,
     pub message: String
 }
 
-impl EndpointResponse{
+impl EndpointResponse {
     pub fn ok(message: &str) -> Self{
         EndpointResponse { status: ResponseStatus::Ok, status_code: 200, message: message.to_string() }
     }
@@ -54,7 +68,7 @@ impl EndpointResponse{
     }
 }
 
-pub struct EndpointRequest{
+pub struct EndpointRequest {
     pub method: Method,
     pub path: String,
     pub version: String,
@@ -62,23 +76,23 @@ pub struct EndpointRequest{
 
 type EndpointEvent = Box<dyn Fn(EndpointRequest) -> EndpointResponse + Send + Sync + 'static>;
 
-struct Endpoint{
+struct Endpoint {
     method: Method,
     path: String,
     event: EndpointEvent
 }
 
-pub struct Server{
+pub struct Server {
     endpoints: Vec<Endpoint>,
     amount_of_threads: usize
 }
 
-impl Server{
+impl Server {
     pub fn new(amount_of_threads: usize) -> Server {
         Server { endpoints: Vec::new(), amount_of_threads }
     }
 
-    pub fn get(&mut self, path: &str, f: EndpointEvent){
+    pub fn get(&mut self, path: &str, f: EndpointEvent) {
         self.endpoints.push(Endpoint {
             method: Method::GET,
             path: path.to_string(),
@@ -86,16 +100,17 @@ impl Server{
         });
     }
 
-    pub fn listen(self, port: &str){
+    pub fn listen(self, port: &str) {
         let endpoints = Arc::new(self.endpoints);
         let port: String = "127.0.0.1:".to_owned() + port;
         
-        let listener = TcpListener::bind(port).unwrap();
+        let listener = TcpListener::bind(port)
+            .expect("Port couldn't be bounded");
         let pool = ThreadPool::new(self.amount_of_threads);
 
         for stream in listener.incoming() {
             let endpoints = Arc::clone(&endpoints);
-            let stream = stream.unwrap();
+            let stream = stream.expect("Stream couldn't be read");
 
             pool.execute(move || {
                 handle_request(stream, endpoints);
@@ -104,51 +119,70 @@ impl Server{
     }
 }
 
-fn parse_method(raw: &Option<&str>) -> Method{
-    let method = match raw {
-        Some("GET") => Method::GET,
-        Some("POST") => Method::POST,
-        Some("PUT") => Method::PUT,
-        Some("DELETE") => Method::DELETE,
-        _ => Method::UNKNOWN,
-    };
+fn parse_method(raw: &Option<&str>) -> Method {
+    let method = Method::from_str(raw.unwrap()).unwrap_or_else(|_| {
+        Method::UNKNOWN
+    });
 
     method
 }
 
-fn parse_request(raw: &String) -> (&str, &str, &str) {
-    let mut parts = raw.split_whitespace();
+fn send_response(request: EndpointRequest, response: EndpointResponse, mut stream: TcpStream){
+    let (status, status_code, mess_len, message) = (response.status, response.status_code, response.message.len(), response.message);
 
-    let method = parts.next().unwrap();
-    let route = parts.next().unwrap();
-    let version = parts.next().unwrap();
-
-    return (method, route, version);
+    let response = format!("{} {status_code} {status}\r\nContent-Length: {mess_len}\r\n\r\n{message}", request.version);
+    stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
+        panic!("Server couldn't send a response | {err}");
+    })
 }
 
-fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>){
+fn send_not_found(request: EndpointRequest, mut stream: TcpStream){
+    let message = "Endpoint not found!";
+    let mess_len = message.len();
+    let response = format!("{} 404 {}\r\nContent-Length: {mess_len}\r\n\r\n{message}", request.version, ResponseStatus::NotFound);
+    stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
+        panic!("Server couldn't send a 404 response | {err}");
+    })
+}
+
+fn parse_request(raw: &String) -> EndpointRequest {
+    let mut parts = raw.split_whitespace();
+
+    let method = parts.next().unwrap_or_else(|| -> &str {
+        println!("'Method' couldn't be read from HTTP request, passing default (GET)");
+        "GET"
+    });
+    let route = parts.next().unwrap_or_else(|| -> &str {
+        println!("'Route' couldn't be read from HTTP request, passing default (/)");
+        "/"
+    });
+    let version = parts.next().unwrap_or_else(|| -> &str {
+        println!("'Version' couldn't be read from HTTP request, passing default (HTML/1.1)");
+        "HTML/1.1"
+    });
+
+    EndpointRequest {method: Method::from_str(method).unwrap_or_else(|_| {
+        Method::UNKNOWN
+    }), path: route.to_string(), version: version.to_string()}
+}
+
+fn handle_request(stream: TcpStream, endpoints: Arc<Vec<Endpoint>>) {
     let buf_reader = BufReader::new(&stream);
     let request_line = buf_reader.lines().next().unwrap().unwrap();
 
     let method = parse_method(&request_line.split_whitespace().next());
 
     let request = parse_request(&request_line);
-    let (route, version) = (request.1, request.2);
-    let response: String;
+    let (route, version) = (&request.path, &request.version);
 
     if let Some(endpoint) = endpoints
         .iter()
-        .find(|_endpoint| _endpoint.method == method && _endpoint.path == route)
+        .find(|_endpoint| _endpoint.method == method && _endpoint.path == *route)
     {
         let event = (endpoint.event)(EndpointRequest { method, path: route.to_string(), version: version.to_string() });
 
-        let (status, status_code, mess_len, message) = (event.status, event.status_code, event.message.len(), event.message);
-        response = format!("{} {status_code} {status}\r\nContent-Length: {mess_len}\r\n\r\n{message}", version);
+        send_response(request, event, stream);
     } else {
-        let message = "Endpoint not found!";
-        let mess_len = message.len();
-        response = format!("{} 404 NOT FOUND\r\nContent-Length: {mess_len}\r\n\r\n{message}", version);
+        send_not_found(request, stream);
     }
-
-    stream.write_all(response.as_bytes()).unwrap();
 }
