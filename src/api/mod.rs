@@ -10,51 +10,82 @@ pub struct Server {
     amount_of_threads: usize
 }
 
+pub struct RouteBuilder<'a> {
+    server: &'a mut Server,
+    endpoint: Endpoint
+}
+
+impl <'a> RouteBuilder<'a> {
+    pub fn middleware(mut self, middleware: Arc<Middleware>) -> Self {
+        self.endpoint.l_middlewares.as_mut().unwrap().push(middleware);
+        
+        self
+    }
+
+    pub fn handler(mut self, handler: EndpointEvent){
+        self.endpoint.event = handler;
+
+        self.server.endpoints.push(self.endpoint);
+    }
+}
+
 impl Server {
     pub fn new(amount_of_threads: usize) -> Server {
         Server { endpoints: Vec::new(), middlewares: Vec::new(), amount_of_threads }
     }
 
-    pub fn use_global_midd(&mut self, f: MiddlewareEvent) {
+    pub fn global_middleware(&mut self, f: MiddlewareEvent) {
         self.middlewares.push(Middleware { 
             event: f
         });
     }
 
-    pub fn get(&mut self, path: &str, m_f: Option<Vec<Arc<Middleware>>>, f: EndpointEvent) {
-        self.endpoints.push(Endpoint {
-            method: Method::GET,
-            path: path.to_string(),
-            event: f,
-            l_middlewares: m_f
-        });
+    pub fn get(&mut self, path: &str) -> RouteBuilder {
+        RouteBuilder {
+            server: self,
+            endpoint: Endpoint {
+                method: Method::GET,
+                path: path.to_string(),
+                event: None,
+                l_middlewares: Some(Vec::new())
+            }
+        }
     }
 
-    pub fn post(&mut self, path: &str, m_f: Option<Vec<Arc<Middleware>>>, f: EndpointEvent) {
-        self.endpoints.push(Endpoint {
-            method: Method::POST,
-            path: path.to_string(),
-            event: f,
-            l_middlewares: m_f
-        })
+    pub fn post(&mut self, path: &str) -> RouteBuilder {
+        RouteBuilder {
+            server: self,
+            endpoint: Endpoint {
+                method: Method::POST,
+                path: path.to_string(),
+                event: None,
+                l_middlewares: Some(Vec::new())
+            }
+        }
     }
 
-    pub fn put(&mut self, path:& str, m_f: Option<Vec<Arc<Middleware>>>, f: EndpointEvent) {
-        self.endpoints.push(Endpoint {
-            method: Method::PUT,
-            path: path.to_string(),
-            event: f,
-            l_middlewares: m_f
-        })
+    pub fn put(&mut self, path: &str) -> RouteBuilder {
+        RouteBuilder {
+            server: self,
+            endpoint: Endpoint {
+                method: Method::PUT,
+                path: path.to_string(),
+                event: None,
+                l_middlewares: Some(Vec::new())
+            }
+        }
     }
 
-    pub fn delete(&mut self, path:& str, m_f: Option<Vec<Arc<Middleware>>>, f: EndpointEvent) {
-        self.endpoints.push(Endpoint {
-            method: Method::DELETE,
-            path: path.to_string(),
-            event: f,
-            l_middlewares: m_f
-        })
+    pub fn delete(&mut self, path: &str) -> RouteBuilder {
+        RouteBuilder {
+            server: self,
+            endpoint: Endpoint {
+                method: Method::DELETE,
+                path: path.to_string(),
+                event: None,
+                l_middlewares: Some(Vec::new())
+            }
+        }
     }
 
     pub fn listen(self, port: &str) {
@@ -132,12 +163,10 @@ fn parse_request_headers(buf_reader: &mut BufReader<&TcpStream>) -> EndpointRequ
     }
 }
 
-fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpStream){
-    let response = (endpoint.event)(EndpointRequest { method: request.method, path: request.path, version: request.version.clone(), headers: request.headers, body: request.body });
-
+fn parse_response(version: String, response: EndpointResponse) -> String {
     let (status, status_code, mess_len, body, headers) = (response.status, response.status_code, response.body.len(), response.body, response.headers);
 
-    let mut response = format!("{} {status_code} {status}\r\n", request.version);
+    let mut response = format!("{} {status_code} {status}\r\n", version);
 
     for (key, value) in &headers{
         response.push_str(&format!("{}: {}\r\n", key, value));
@@ -146,12 +175,20 @@ fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpS
     response.push_str(&format!("Content-Length: {}\r\n\r\n", mess_len));
     response.push_str(&body);
 
+    response
+}
+
+fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpStream) {
+    let response = (endpoint.event.as_ref().unwrap())(EndpointRequest { method: request.method, path: request.path, version: request.version.clone(), headers: request.headers, body: request.body });
+
+    let response = parse_response(request.version, response);
+
     stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
         panic!("Server couldn't send a response | {err}");
     })
 }
 
-fn send_not_found(request: EndpointRequest, mut stream: TcpStream){
+fn send_not_found(request: EndpointRequest, mut stream: TcpStream) {
     let message = "Endpoint not found!";
     let mess_len = message.len();
     let response = format!("{} 404 {}\r\nContent-Type: text/plain\r\nContent-Length: {mess_len}\r\n\r\n{message}", request.version, ResponseStatus::NotFound);
@@ -160,11 +197,23 @@ fn send_not_found(request: EndpointRequest, mut stream: TcpStream){
     })
 }
 
-fn handle_middleware(midd: &Middleware, request: &EndpointRequest){
-    (midd.event)(request);
+fn send_middleware_halt(request: &EndpointRequest, response: EndpointResponse, mut stream: TcpStream) -> TcpStream {
+    let response = parse_response(request.version.clone(), response);
+
+    stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
+        panic!("Server couldn't send middleware halt response | {err}")
+    });
+
+    stream
 }
 
-fn handle_request(stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares: Arc<Vec<Middleware>>) {
+fn handle_middleware(midd: &Middleware, request: &EndpointRequest) -> Option<EndpointResponse> {
+    let middleware = (midd.event)(request);
+
+    middleware.response
+}
+
+fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares: Arc<Vec<Middleware>>) {
     let mut buf_reader = BufReader::new(&stream);
 
     let parsed_request: EndpointRequest = parse_request_headers(&mut buf_reader);
@@ -172,7 +221,15 @@ fn handle_request(stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares:
     let route = &parsed_request.path;
 
     for middleware in middlewares.iter(){
-        handle_middleware(middleware, &parsed_request);
+        let result = handle_middleware(middleware, &parsed_request);
+
+        match result {
+            Some(response) => {
+                send_middleware_halt(&parsed_request, response, stream);
+                return
+            },
+            None => {}
+        }
     }
 
     if let Some(endpoint) = endpoints
@@ -183,7 +240,15 @@ fn handle_request(stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares:
         match &endpoint.l_middlewares {
             Some(middlewares) => {
                 for middleware in middlewares {
-                    handle_middleware(&middleware, &parsed_request);
+                    let result = handle_middleware(&middleware, &parsed_request);
+
+                    match result {
+                        Some(response) => {
+                            send_middleware_halt(&parsed_request, response, stream);
+                            return
+                        },
+                        None => {}
+                    }
                 }
             },
             None => {}

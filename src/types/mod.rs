@@ -114,7 +114,7 @@ pub struct EndpointRequest {
     pub body: Vec<u8>,
 }
 
-pub type EndpointEvent = Box<dyn Fn(EndpointRequest) -> EndpointResponse + Send + Sync + 'static>;
+pub type EndpointEvent = Option<Box<dyn Fn(EndpointRequest) -> EndpointResponse + Send + Sync + 'static>>;
 
 pub type MiddlewareEvent = Box<dyn Fn(&EndpointRequest) -> MiddlewareResponse + Send + Sync>;
 
@@ -131,15 +131,15 @@ pub struct Middleware {
 
 pub struct MiddlewareResponse {
     pub is_success: bool,
-    pub error: Option<String>,
+    pub response: Option<EndpointResponse>,
 }
 
 impl MiddlewareResponse {
     pub fn success() -> Self{
-        MiddlewareResponse { is_success: true, error: None }
+        MiddlewareResponse { is_success: true, response: None }
     }
 
-    pub fn failure(message: String) -> Self{
-        MiddlewareResponse { is_success: false, error: Some(message) }
+    pub fn failure(response: EndpointResponse) -> Self{
+        MiddlewareResponse { is_success: false, response: Some(response) }
     }
 }
