@@ -1,5 +1,5 @@
 use core::fmt;
-use std::{collections::HashMap, fs, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, str::FromStr, sync::Arc};
+use std::{collections::HashMap, fs, io::{BufRead, BufReader, Read, Write}, net::{TcpListener, TcpStream}, path::Path, str::FromStr, sync::Arc};
 
 use crate::{multithreads::ThreadPool, types::{Endpoint, EndpointEvent, EndpointRequest, EndpointResponse, Method, Middleware, MiddlewareEvent, ResponseStatus}};
 
@@ -262,7 +262,7 @@ fn parse_response(version: String, response: EndpointResponse) -> String {
     response
 }
 
-fn parse_file_response(version: String, response: EndpointResponse) -> (String, Vec<u8>) {
+fn parse_file_response(version: String, response: EndpointResponse, route: &str) -> (String, Vec<u8>) {
     let (status, status_code, mess_len, body, headers) = (response.status, response.status_code, response.body.len(), response.body, response.headers);
 
     let mut response = format!("{} {status_code} {status}\r\n", version);
@@ -271,9 +271,25 @@ fn parse_file_response(version: String, response: EndpointResponse) -> (String, 
         response.push_str(&format!("{}: {}\r\n", key, value));
     }
 
+    if is_image(route) {
+        response.push_str(&format!("{}: {}\r\n", "Content-Type", "image/jpeg"))
+    }
+
     response.push_str(&format!("Content-Length: {}\r\n\r\n", mess_len));
 
     (response, body)
+}
+
+fn is_image(path: &str) -> bool {
+    match Path::new(path).extension() {
+        Some(ext) => {
+            matches!(
+                ext.to_str().unwrap_or("").to_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "gif" | "webp"
+            )
+        }
+        None => false,
+    }
 }
 
 fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpStream) {
@@ -358,7 +374,7 @@ fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewa
     
     if let Some(response) = find_static_folder(&static_folders, route) {
 
-        let (response, body) = parse_file_response(parsed_request.version, response);
+        let (response, body) = parse_file_response(parsed_request.version, response, route);
 
         stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
             panic!("Server couldn't send static file headers response | {err}")
