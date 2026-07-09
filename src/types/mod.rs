@@ -1,4 +1,5 @@
-use std::{collections::HashMap, fmt, fs, str::FromStr, sync::Arc};
+use std::{collections::HashMap, fmt, fs, str::{FromStr, Utf8Error}, sync::Arc};
+use serde_json::Value;
 
 #[derive(PartialEq)]
 pub enum Method {
@@ -56,33 +57,33 @@ impl fmt::Display for ResponseStatus {
 pub struct EndpointResponse {
     pub status: ResponseStatus,
     pub status_code: u16,
-    pub body: String,
+    pub body: Vec<u8>,
     pub headers: HashMap<String, String>
 }
 
 impl EndpointResponse {
-    pub fn ok(message: &str) -> Self{
-        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: message.to_string(), headers: HashMap::new()}
+    pub fn ok(body: Vec<u8>) -> Self{
+        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: body, headers: HashMap::new()}
     }
 
-    pub fn bad(message: &str) -> Self{
-        EndpointResponse { status: ResponseStatus::BadRequest, status_code: 400, body: message.to_string(), headers: HashMap::new() }
+    pub fn bad(body: Vec<u8>) -> Self{
+        EndpointResponse { status: ResponseStatus::BadRequest, status_code: 400, body: body, headers: HashMap::new() }
     }
 
-    pub fn not_found(message: &str) -> Self{
-        EndpointResponse { status: ResponseStatus::NotFound, status_code: 404, body: message.to_string(), headers: HashMap::new() }
+    pub fn not_found(body: Vec<u8>) -> Self{
+        EndpointResponse { status: ResponseStatus::NotFound, status_code: 404, body: body, headers: HashMap::new() }
     }
 
-    pub fn internal(message: &str) -> Self{
-        EndpointResponse { status: ResponseStatus::InternalServerError, status_code: 500, body: message.to_string(), headers: HashMap::new() }
+    pub fn internal(body: Vec<u8>) -> Self{
+        EndpointResponse { status: ResponseStatus::InternalServerError, status_code: 500, body: body, headers: HashMap::new() }
     }
 
-    pub fn text(message: &str) -> Self{
+    pub fn text(body: Vec<u8>) -> Self{
         let mut headers = HashMap::new();
 
         headers.insert(String::from("Content-Type"), String::from("text/plain"));
 
-        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: message.to_string(), headers}
+        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: body, headers}
     }
 
     pub fn html(file_path: &str) -> Self{
@@ -94,7 +95,7 @@ impl EndpointResponse {
 
         headers.insert(String::from("Content-Type"), String::from("text/html"));
 
-        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: contents, headers }
+        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: contents.as_bytes().to_vec(), headers }
     }
 
     pub fn json(body: &str) -> Self{
@@ -102,7 +103,7 @@ impl EndpointResponse {
 
         headers.insert(String::from("Content-Type"), String::from("application/json"));
 
-        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: body.to_string(), headers }
+        EndpointResponse { status: ResponseStatus::Ok, status_code: 200, body: body.as_bytes().to_vec(), headers }
     }
 }
 
@@ -112,6 +113,15 @@ pub struct EndpointRequest {
     pub version: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+
+    pub params: HashMap<String, String>,
+    pub query: HashMap<String, String>
+}
+
+impl EndpointRequest {
+    pub fn json(&self) -> Result<Value, serde_json::Error> {
+        serde_json::from_slice(&self.body)
+    }
 }
 
 pub type EndpointEvent = Option<Box<dyn Fn(EndpointRequest) -> EndpointResponse + Send + Sync + 'static>>;

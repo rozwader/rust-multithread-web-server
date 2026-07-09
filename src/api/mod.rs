@@ -6,8 +6,14 @@ use crate::{multithreads::ThreadPool, types::{Endpoint, EndpointEvent, EndpointR
 
 pub struct Server {
     endpoints: Vec<Endpoint>,
+    static_folders: Vec<StaticFolder>,
     middlewares: Vec<Middleware>,
     amount_of_threads: usize
+}
+
+pub struct StaticFolder{
+    pub route: String,
+    pub directory: String,
 }
 
 pub struct RouteBuilder<'a> {
@@ -34,7 +40,7 @@ impl <'a> RouteBuilder<'a> {
 
 impl Server {
     pub fn new(amount_of_threads: usize) -> Server {
-        Server { endpoints: Vec::new(), middlewares: Vec::new(), amount_of_threads }
+        Server { endpoints: Vec::new(), middlewares: Vec::new(), amount_of_threads, static_folders: Vec::new() }
     }
 
     pub fn global_middleware(&mut self, f: MiddlewareEvent) {
@@ -91,9 +97,14 @@ impl Server {
         }
     }
 
+    pub fn static_file(&mut self, route: &str, directory: &str) {
+        self.static_folders.push(StaticFolder { route: route.to_string(), directory: directory.to_string() })
+    }
+
     pub fn listen(self, port: &str) {
         let endpoints = Arc::new(self.endpoints);
         let middlewares = Arc::new(self.middlewares);
+        let static_folders = Arc::new(self.static_folders);
 
         let port: String = "127.0.0.1:".to_owned() + port;
         
@@ -104,23 +115,91 @@ impl Server {
         for stream in listener.incoming() {
             let endpoints = Arc::clone(&endpoints);
             let middlewares = Arc::clone(&middlewares);
+            let static_folders = Arc::clone(&static_folders);
             let stream = stream.expect("Stream couldn't be read");
 
             pool.execute(move || {
-                handle_request(stream, endpoints, middlewares);
+                handle_request(stream, endpoints, middlewares, static_folders);
             });
         }
     }
 }
 
-fn parse_request_title(raw: &str) -> (&str, &str, &str) {
+fn match_route(endpoint_path: &str, request_path: &str) -> Option<HashMap<String,String>> {
+    let split_req_path: Vec<&str> = request_path.split("/").filter(|s| !s.is_empty()).collect();
+    let split_end_path: Vec<&str> = endpoint_path.split("/").filter(|s| !s.is_empty()).collect();
+
+    if split_end_path.len() != split_req_path.len() {
+        return None;
+    }
+
+    let mut params = HashMap::new();
+
+    for (endpoint_part, request_part) in split_end_path.iter().zip(split_req_path.iter()) {
+        if endpoint_part.starts_with(':') {
+            let key = endpoint_part.trim_start_matches(':');
+            params.insert(key.to_string(), request_part.to_string());
+        } else if endpoint_part != request_part {
+            return None;
+        }
+    }
+
+    return Some(params);
+}
+
+fn find_static_folder (folders: &Vec<StaticFolder>, path: &str) -> Option<EndpointResponse> {
+    for folder in folders {
+        if path.starts_with(&folder.route) {
+            let file_path = path.trim_start_matches(&folder.route);
+
+            let full_path = format!("{}/{}", folder.directory, file_path);
+
+            if let Ok(content) = fs::read(full_path) {
+                return Some(
+                    EndpointResponse::ok(content)
+                )
+            } else {
+                return None
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+
+    if query.is_empty() {
+        return map;
+    }
+
+    for pair in query.split("&") {
+        let mut split = pair.splitn(2, "=");
+
+        let key = split.next().unwrap_or("");
+        let value = split.next().unwrap_or("");
+
+        map.insert(key.to_string(), value.to_string());
+    }
+
+    map
+}
+
+fn parse_request_title(raw: &str) -> (&str, &str, &str, &str) {
     let mut line = raw.split_whitespace();
 
     let method = line.next().unwrap();
+
     let route = line.next().unwrap();
+    let mut split = route.splitn(2, '?');
+
+    let path = split.next().unwrap_or("");
+    let query = split.next().unwrap_or("");
+
     let version = line.next().unwrap();
 
-    (method, route, version)
+    (method, path, version, query)
 }
 
 fn parse_request_headers(buf_reader: &mut BufReader<&TcpStream>) -> EndpointRequest {
@@ -161,8 +240,10 @@ fn parse_request_headers(buf_reader: &mut BufReader<&TcpStream>) -> EndpointRequ
         method: Method::from_str(parsed_line.0).unwrap_or_else(|()| {Method::UNKNOWN}), 
         path: parsed_line.1.to_string(), 
         version: parsed_line.2.to_string(), 
-        headers, 
-        body 
+        headers,
+        body,
+        params: HashMap::new(),
+        query: parse_query(parsed_line.3)
     }
 }
 
@@ -176,15 +257,30 @@ fn parse_response(version: String, response: EndpointResponse) -> String {
     }
 
     response.push_str(&format!("Content-Length: {}\r\n\r\n", mess_len));
-    response.push_str(&body);
+    response.push_str(&String::from_utf8(body).unwrap());
 
     response
 }
 
-fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpStream) {
-    let response = (endpoint.event.as_ref().unwrap())(EndpointRequest { method: request.method, path: request.path, version: request.version.clone(), headers: request.headers, body: request.body });
+fn parse_file_response(version: String, response: EndpointResponse) -> (String, Vec<u8>) {
+    let (status, status_code, mess_len, body, headers) = (response.status, response.status_code, response.body.len(), response.body, response.headers);
 
-    let response = parse_response(request.version, response);
+    let mut response = format!("{} {status_code} {status}\r\n", version);
+
+    for (key, value) in &headers{
+        response.push_str(&format!("{}: {}\r\n", key, value));
+    }
+
+    response.push_str(&format!("Content-Length: {}\r\n\r\n", mess_len));
+
+    (response, body)
+}
+
+fn send_response(request: EndpointRequest, endpoint: &Endpoint, mut stream: TcpStream) {
+    let version = request.version.clone();
+    let response = (endpoint.event.as_ref().unwrap())(request);
+
+    let response = parse_response(version, response);
 
     stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
         panic!("Server couldn't send a response | {err}");
@@ -216,10 +312,10 @@ fn handle_middleware(midd: &Middleware, request: &EndpointRequest) -> Option<End
     middleware.response
 }
 
-fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares: Arc<Vec<Middleware>>) {
+fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewares: Arc<Vec<Middleware>>, static_folders: Arc<Vec<StaticFolder>>) {
     let mut buf_reader = BufReader::new(&stream);
 
-    let parsed_request: EndpointRequest = parse_request_headers(&mut buf_reader);
+    let mut parsed_request: EndpointRequest = parse_request_headers(&mut buf_reader);
     let method = &parsed_request.method;
     let route = &parsed_request.path;
 
@@ -235,10 +331,9 @@ fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewa
         }
     }
 
-    if let Some(endpoint) = endpoints
-        .iter()
-        .find(|_endpoint| _endpoint.method == *method && _endpoint.path == *route)
-    {
+    if let Some(endpoint) = endpoints.iter().find(|_endpoint| _endpoint.method == *method && match_route(&_endpoint.path, route).is_some()){
+        let params = match_route(&endpoint.path, route).unwrap(); // won't panic, because it is a second fn fire after it already worked
+        parsed_request.params = params;
 
         match &endpoint.l_middlewares {
             Some(middlewares) => {
@@ -258,7 +353,23 @@ fn handle_request(mut stream: TcpStream, endpoints: Arc<Vec<Endpoint>>, middlewa
         }
 
         send_response(parsed_request, endpoint, stream);
-    } else {
-        send_not_found(parsed_request, stream);
+        return;
     }
+    
+    if let Some(response) = find_static_folder(&static_folders, route) {
+
+        let (response, body) = parse_file_response(parsed_request.version, response);
+
+        stream.write_all(response.as_bytes()).unwrap_or_else(|err| {
+            panic!("Server couldn't send static file headers response | {err}")
+        });
+
+        stream.write_all(&body).unwrap_or_else(|err| {
+            panic!("Server couldn't send static file response | {err}")
+        });
+
+        return;
+    }
+
+    send_not_found(parsed_request, stream);
 }

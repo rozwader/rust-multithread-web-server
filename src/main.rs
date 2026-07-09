@@ -23,7 +23,7 @@ fn main() {
 
     let local_midd: Arc<Middleware> = Arc::new(Middleware { event: Box::new(|req| {
         println!("Local middleware works!");
-        MiddlewareResponse::failure(EndpointResponse::not_found("ERROR - NO TOKEN"))
+        MiddlewareResponse::failure(EndpointResponse::not_found(Into::into("ERROR")))
     }) });
 
     server
@@ -31,16 +31,39 @@ fn main() {
         .middleware(Arc::clone(&local_midd))
         .middleware(Arc::clone(&local_midd))
         .handler(
-            |req: EndpointRequest| {
-                EndpointResponse::ok("Hello World")
+            |req| {
+                EndpointResponse::ok(Into::into("Hello World"))
             }
         );
+
+    server
+        .get("/about/:id")
+        .handler(
+            |req | {
+                EndpointResponse::ok(Into::into("Found"))
+            }
+        );
+
+    server
+        .get("/about/:id/:page_id")
+        .handler(
+            |req | {
+                println!("{:?}", req.params);
+                println!("{:?}", req.query);
+                EndpointResponse::ok(Into::into("Found"))
+            }
+        );
+
+    server
+        .static_file("/public", "./public");
 
     server
         .get("/json")
         .handler(
             |req| {
-                EndpointResponse::json("{response: 'response in JSON'}")
+                let json = req.json().unwrap();
+                println!("{}", json["request"]);
+                EndpointResponse::json("{'response': 'response in JSON'}")
             }
         );
 
@@ -57,7 +80,7 @@ fn main() {
         .handler(
             |req| {
                 // logic for adding user to the database
-                EndpointResponse::ok("User created")
+                EndpointResponse::ok(Into::into("User created"))
             }
         );
 
